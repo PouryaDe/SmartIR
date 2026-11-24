@@ -129,6 +129,25 @@ function isWebBrowser(string $userAgent, string $acceptHeader): bool
 }
 
 /**
+ * Normalizes a configured proxy URL so SOCKS5 proxies always resolve DNS
+ * remotely (`socks5h://`). Modern libcurl lets an explicit `socks5://` scheme
+ * in `CURLOPT_PROXY` override `CURLPROXY_SOCKS5_HOSTNAME`, causing local DNS
+ * resolution on the Iranian edge server.
+ *
+ * @param string $proxyUrl Raw proxy URL from config.php.
+ * @return string Normalized proxy URL, or empty string when unset.
+ */
+function normalizeProxyUrl(string $proxyUrl): string
+{
+    $proxyUrl = str_replace(["\r", "\n", "\0"], '', trim($proxyUrl));
+    if ($proxyUrl === '') {
+        return '';
+    }
+
+    return preg_replace('/^socks5h?:\/\//i', 'socks5h://', $proxyUrl) ?? $proxyUrl;
+}
+
+/**
  * Fetches JSON data from a given API URL with a 5-minute file-based cache and optional stale fallback.
  *
  * @param string $apiUrl               The full URL of the API endpoint.
@@ -176,7 +195,7 @@ function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false): ?a
         }
     }
 
-    $proxyUrl     = defined('PROXY_URL') ? trim(PROXY_URL) : '';
+    $proxyUrl     = defined('PROXY_URL') ? normalizeProxyUrl((string) PROXY_URL) : '';
     $acceptHeader = str_replace(["\r", "\n"], '', $_SERVER['HTTP_ACCEPT'] ?? 'application/json');
     $clientIp     = getClientIp();
 
@@ -260,7 +279,7 @@ function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false): ?a
 
         if ($attempt['use_proxy'] && $proxyUrl !== '') {
             curl_setopt($ch, CURLOPT_PROXY, $proxyUrl);
-            if (stripos($proxyUrl, 'socks5h://') === 0 || stripos($proxyUrl, 'socks5://') === 0) {
+            if (str_starts_with($proxyUrl, 'socks5h://')) {
                 curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_SOCKS5_HOSTNAME);
             } elseif (stripos($proxyUrl, 'http://') === 0 || stripos($proxyUrl, 'https://') === 0) {
                 curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_HTTP);

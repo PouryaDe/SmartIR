@@ -32,7 +32,7 @@ This document establishes the architecture, network behaviors, security guidelin
 ### A. Network Connection Hierarchy
 - **When `PROXY_URL` is configured in `config.php`**:
   - **Attempt 1: Proxy First over IPv4** (`connect_timeout = 4s`, `timeout = 8s`, `CURL_IPRESOLVE_V4`):
-    Bypasses Iranian international censorship, filtering spikes, and dead connection timeouts directly without latency penalty.
+    Bypasses Iranian international censorship, filtering spikes, and dead connection timeouts directly without latency penalty. Any `socks5://` proxy URL is automatically normalized to `socks5h://` (`CURLPROXY_SOCKS5_HOSTNAME`) so upstream hostnames are resolved remotely by the proxy rather than locally on the edge server.
   - **Attempt 2: Direct IPv4 Fallback** (`connect_timeout = 3s`, `timeout = 6s`, `CURL_IPRESOLVE_V4`):
     Ensures connectivity if the upstream proxy server temporarily drops.
 - **When `PROXY_URL` is empty**:
