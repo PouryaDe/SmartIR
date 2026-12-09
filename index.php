@@ -543,14 +543,33 @@ function processSubscription(string $url, string $apiUrl): void
 // 2. Route Definitions
 // ==========================================
 
-Route::add('/([\d\w\-]+)', function ($smartlink_id) {
+/**
+ * Normalizes the current request query string into a leading-'?' suffix or empty string.
+ */
+function buildNormalizedQuerySuffix(): string
+{
     $queryString = str_replace(["\r", "\n"], '', $_SERVER['QUERY_STRING'] ?? '');
     if ($queryString !== '') {
-        $queryString = preg_replace_callback('/[^\x21-\x7E]+/', function ($matches) {
+        $queryString = (string) preg_replace_callback('/[^\x21-\x7E]+/', function ($matches) {
             return rawurlencode($matches[0]);
         }, $queryString);
     }
-    $query  = $queryString !== '' ? '?' . $queryString : '';
+
+    return $queryString !== '' ? '?' . $queryString : '';
+}
+
+Route::add('/profile/([\d\w\-]+)', function ($smartlink_id) {
+    $url = 'https://' . API_DOMAIN . "/profile/{$smartlink_id}" . buildNormalizedQuerySuffix();
+    renderHtmlRedirect($url, '');
+});
+
+Route::add('/profile/([\d\w\-]+)/([\d\w\-]+)', function ($uuid, $server) {
+    $url = 'https://' . API_DOMAIN . "/profile/{$uuid}/{$server}" . buildNormalizedQuerySuffix();
+    renderHtmlRedirect($url, '');
+});
+
+Route::add('/([\d\w\-]+)', function ($smartlink_id) {
+    $query  = buildNormalizedQuerySuffix();
     $url    = 'https://' . API_DOMAIN . "/{$smartlink_id}/" . $query;
     $apiUrl = 'https://' . API_DOMAIN . "/api/{$smartlink_id}/" . $query;
     processSubscription($url, $apiUrl);
