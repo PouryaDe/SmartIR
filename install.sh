@@ -1462,22 +1462,43 @@ function normalize_proxy_url() {
     fi
 }
 
+# Masks authentication credentials inside a proxy URL for safe terminal display.
+# Arguments:
+#   $1 - Proxy URL (e.g., socks5h://user:pass@host:port)
+# Outputs:
+#   Credential-masked proxy URL
+function mask_proxy_url() {
+    local p="$1"
+    if [[ "$p" =~ ^([a-zA-Z0-9+.-]+://)([^:@/]+):([^@/]+)@(.*)$ ]]; then
+        echo "${BASH_REMATCH[1]}${BASH_REMATCH[2]}:***@${BASH_REMATCH[4]}"
+    elif [[ "$p" =~ ^([a-zA-Z0-9+.-]+://)([^@/]+)@(.*)$ ]]; then
+        echo "${BASH_REMATCH[1]}***@${BASH_REMATCH[3]}"
+    else
+        echo "$p"
+    fi
+}
+
 # Formats an HTTP status code and latency from an upstream probe into a readable badge.
 # Arguments:
-#   $1 - HTTP status code (e.g., 200, 403, 000)
+#   $1 - HTTP status code (e.g., 200, 403, 407, 000)
 #   $2 - Request latency in seconds (optional)
 # Returns:
-#   0 if upstream is reachable, 1 if failed/blocked/rate-limited/5xx
+#   0 if upstream is reachable, 1 if failed/blocked/auth-failed/rate-limited/5xx
 function format_upstream_status() {
     local code="${1:-000}"
+    code=$(printf '%s' "$code" | tr -d '\r\n ')
     local time_s="${2:-}"
+    time_s=$(printf '%s' "$time_s" | tr -d '\r\n ')
     local time_suffix=""
     if [ -n "$time_s" ] && [ "$time_s" != "0" ]; then
         time_suffix=" ${DIM}(${time_s}s)${NC}"
     fi
 
-    if [ "$code" == "000" ] || [ -z "$code" ]; then
+    if ! [[ "$code" =~ ^[0-9]{3}$ ]] || [ "$code" == "000" ]; then
         echo -e "${RED}FAILED (Connection/Timeout)${NC}${time_suffix}"
+        return 1
+    elif [ "$code" == "407" ]; then
+        echo -e "${RED}PROXY AUTH FAILED (HTTP 407)${NC}${time_suffix}"
         return 1
     elif [ "$code" == "403" ]; then
         echo -e "${RED}BLOCKED (HTTP 403 Forbidden - WAF/IP block)${NC}${time_suffix}"
@@ -1497,6 +1518,49 @@ function format_upstream_status() {
     fi
 }
 
+# Probes an HTTPS URL over a specific routing mode and outputs "<http_code> <time_total>".
+# Arguments:
+#   $1 - curl binary path
+#   $2 - Target URL
+#   $3 - Routing mode ("proxy", "ipv4", or "ipv6")
+#   $4 - Normalized proxy URL (required when mode is "proxy")
+# Outputs:
+#   Single line "<http_code> <time_total>"
+function probe_upstream_route() {
+    local curl_bin="$1"
+    local url="$2"
+    local mode="$3"
+    local norm_proxy="${4:-}"
+    local raw_res=""
+
+    # Capture stdout without appending fallback text so curl's own "000 <time>" stays single-line
+    case "$mode" in
+        proxy)
+            raw_res=$("$curl_bin" -s -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 5 --max-time 10 --proxy "$norm_proxy" "$url" 2>/dev/null) || true
+            ;;
+        ipv4)
+            raw_res=$("$curl_bin" -s -4 -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 4 --max-time 8 "$url" 2>/dev/null) || true
+            ;;
+        ipv6)
+            raw_res=$("$curl_bin" -s -6 -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 4 --max-time 8 "$url" 2>/dev/null) || true
+            ;;
+    esac
+
+    local last_line code time_s
+    last_line=$(printf '%s\n' "$raw_res" | tail -n 1 | tr -d '\r')
+    code=$(printf '%s' "$last_line" | awk '{print $1}')
+    time_s=$(printf '%s' "$last_line" | awk '{print $2}')
+
+    if ! [[ "$code" =~ ^[0-9]{3}$ ]]; then
+        code="000"
+    fi
+    if [ -z "$time_s" ]; then
+        time_s="0"
+    fi
+
+    echo "$code $time_s"
+}
+
 # Tests a proxy URL for basic connectivity (exit IP) and optional upstream API reachability.
 # Arguments:
 #   $1 - Proxy URL
@@ -1514,7 +1578,7 @@ function test_proxy_url() {
     fi
 
     if ! validate_proxy "$proxy_url"; then
-        print_err "Invalid proxy URL format: $proxy_url"
+        print_err "Invalid proxy URL format."
         return 1
     fi
 
@@ -1523,24 +1587,33 @@ function test_proxy_url() {
         return 1
     fi
 
-    local norm_proxy
+    local norm_proxy masked_proxy proxy_scheme
     norm_proxy=$(normalize_proxy_url "$proxy_url")
+    masked_proxy=$(mask_proxy_url "$norm_proxy")
+    proxy_scheme="${norm_proxy%%://*}"
 
-    print_info "Testing proxy connectivity: $norm_proxy"
+    print_info "Testing proxy connectivity: $masked_proxy"
 
     # Test 1: Proxy Connectivity & Exit IP
-    local ip_resp curl_rc
-    ip_resp=$("$curl_bin" -sS --connect-timeout 5 --max-time 10 --proxy "$norm_proxy" -w "\n%{http_code} %{time_total}" "https://api.ipify.org" 2>&1)
-    curl_rc=$?
+    local ip_resp curl_rc=0
+    ip_resp=$("$curl_bin" -sS --connect-timeout 5 --max-time 10 --proxy "$norm_proxy" -w "\n%{http_code} %{time_total}" "https://api.ipify.org" 2>&1) || curl_rc=$?
 
     local last_line ip_code ip_time exit_ip
-    last_line=$(echo "$ip_resp" | tail -n 1 | tr -d '\r')
-    ip_code=$(echo "$last_line" | awk '{print $1}')
-    ip_time=$(echo "$last_line" | awk '{print $2}')
-    exit_ip=$(echo "$ip_resp" | sed '$d' | tr -d '\r' | xargs)
+    last_line=$(printf '%s\n' "$ip_resp" | tail -n 1 | tr -d '\r')
+    ip_code=$(printf '%s' "$last_line" | awk '{print $1}')
+    ip_time=$(printf '%s' "$last_line" | awk '{print $2}')
+    exit_ip=$(printf '%s\n' "$ip_resp" | sed '$d' | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 
-    if [ $curl_rc -ne 0 ] || [ "$ip_code" != "200" ] || [ -z "$exit_ip" ]; then
-        print_err "Proxy connection FAILED (HTTP ${ip_code:-000}): $ip_resp"
+    if [ $curl_rc -ne 0 ] || [ "$ip_code" != "200" ] || ! [[ "$exit_ip" =~ ^([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)$ ]]; then
+        local err_summary
+        err_summary=$(printf '%s\n' "$ip_resp" | head -n 1 | tr -d '\r' | cut -c 1-160)
+        err_summary="${err_summary//"$norm_proxy"/"$masked_proxy"}"
+        err_summary="${err_summary//"$proxy_url"/"$masked_proxy"}"
+        if [ $curl_rc -eq 0 ] && [ "$ip_code" == "200" ]; then
+            print_err "Proxy returned unexpected non-IP response from ipify (HTTP 200): $err_summary"
+        else
+            print_err "Proxy connection FAILED (HTTP ${ip_code:-000}): $err_summary"
+        fi
         return 1
     fi
 
@@ -1556,24 +1629,24 @@ function test_proxy_url() {
         print_info "Comparing routes to upstream API (https://${api_domain}/):"
 
         local p_res p_code p_time p_status p_rc=0
-        p_res=$("$curl_bin" -s -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 5 --max-time 10 --proxy "$norm_proxy" "https://${api_domain}/" 2>/dev/null || echo "000 0")
-        p_code=$(echo "$p_res" | tr -d '\r' | awk '{print $1}')
-        p_time=$(echo "$p_res" | tr -d '\r' | awk '{print $2}')
+        p_res=$(probe_upstream_route "$curl_bin" "https://${api_domain}/" "proxy" "$norm_proxy")
+        p_code=$(printf '%s' "$p_res" | awk '{print $1}')
+        p_time=$(printf '%s' "$p_res" | awk '{print $2}')
         p_status=$(format_upstream_status "$p_code" "$p_time") || p_rc=$?
 
         local v4_res v4_code v4_time v4_status v4_rc=0
-        v4_res=$("$curl_bin" -s -4 -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 4 --max-time 8 "https://${api_domain}/" 2>/dev/null || echo "000 0")
-        v4_code=$(echo "$v4_res" | tr -d '\r' | awk '{print $1}')
-        v4_time=$(echo "$v4_res" | tr -d '\r' | awk '{print $2}')
+        v4_res=$(probe_upstream_route "$curl_bin" "https://${api_domain}/" "ipv4")
+        v4_code=$(printf '%s' "$v4_res" | awk '{print $1}')
+        v4_time=$(printf '%s' "$v4_res" | awk '{print $2}')
         v4_status=$(format_upstream_status "$v4_code" "$v4_time") || v4_rc=$?
 
         local v6_res v6_code v6_time v6_status v6_rc=0
-        v6_res=$("$curl_bin" -s -6 -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 4 --max-time 8 "https://${api_domain}/" 2>/dev/null || echo "000 0")
-        v6_code=$(echo "$v6_res" | tr -d '\r' | awk '{print $1}')
-        v6_time=$(echo "$v6_res" | tr -d '\r' | awk '{print $2}')
+        v6_res=$(probe_upstream_route "$curl_bin" "https://${api_domain}/" "ipv6")
+        v6_code=$(printf '%s' "$v6_res" | awk '{print $1}')
+        v6_time=$(printf '%s' "$v6_res" | awk '{print $2}')
         v6_status=$(format_upstream_status "$v6_code" "$v6_time") || v6_rc=$?
 
-        echo -e "      ${DIM}↳ Via Proxy (socks5h) :${NC} $p_status"
+        echo -e "      ${DIM}↳ Via Proxy (${proxy_scheme}) :${NC} $p_status"
         echo -e "      ${DIM}↳ Direct IPv4         :${NC} $v4_status"
         echo -e "      ${DIM}↳ Direct IPv6         :${NC} $v6_status"
 
@@ -1625,15 +1698,15 @@ function test_site_proxy() {
         fi
 
         local v4_res v4_code v4_time v4_status v4_rc=0
-        v4_res=$("$curl_bin" -s -4 -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 4 --max-time 8 "https://${api}/" 2>/dev/null || echo "000 0")
-        v4_code=$(echo "$v4_res" | tr -d '\r' | awk '{print $1}')
-        v4_time=$(echo "$v4_res" | tr -d '\r' | awk '{print $2}')
+        v4_res=$(probe_upstream_route "$curl_bin" "https://${api}/" "ipv4")
+        v4_code=$(printf '%s' "$v4_res" | awk '{print $1}')
+        v4_time=$(printf '%s' "$v4_res" | awk '{print $2}')
         v4_status=$(format_upstream_status "$v4_code" "$v4_time") || v4_rc=$?
 
         local v6_res v6_code v6_time v6_status v6_rc=0
-        v6_res=$("$curl_bin" -s -6 -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 4 --max-time 8 "https://${api}/" 2>/dev/null || echo "000 0")
-        v6_code=$(echo "$v6_res" | tr -d '\r' | awk '{print $1}')
-        v6_time=$(echo "$v6_res" | tr -d '\r' | awk '{print $2}')
+        v6_res=$(probe_upstream_route "$curl_bin" "https://${api}/" "ipv6")
+        v6_code=$(printf '%s' "$v6_res" | awk '{print $1}')
+        v6_time=$(printf '%s' "$v6_res" | awk '{print $2}')
         v6_status=$(format_upstream_status "$v6_code" "$v6_time") || v6_rc=$?
 
         echo -e "      ${DIM}↳ Direct IPv4 :${NC} $v4_status"
@@ -1694,7 +1767,7 @@ function test_proxy_menu() {
             p=$(get_site_proxy "$d")
             api=$(get_site_api "$d")
             if [ -n "$p" ]; then
-                echo -e "  ${WHITE}$idx)${NC} $d ${DIM}(API: $api | Proxy: $p)${NC}"
+                echo -e "  ${WHITE}$idx)${NC} $d ${DIM}(API: $api | Proxy: $(mask_proxy_url "$p"))${NC}"
             else
                 echo -e "  ${WHITE}$idx)${NC} $d ${DIM}(API: $api | Direct)${NC}"
             fi
