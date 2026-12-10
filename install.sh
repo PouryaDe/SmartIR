@@ -10,7 +10,7 @@ WHITE='\033[1;37m'
 DIM='\033[2m'
 NC='\033[0m'
 
-VERSION="3.3"
+VERSION="3.4"
 
 function print_msg()  { echo -e "${GREEN}  ✔  $1${NC}"; }
 function print_err()  { echo -e "${RED}  ✘  $1${NC}"; }
@@ -1447,6 +1447,319 @@ function remove_proxy_all() {
     print_msg "Proxy removed successfully from all $removed_count site(s). All sites now connect directly."
 }
 
+# Normalizes a proxy URL so socks5:// uses remote DNS resolution (socks5h://),
+# matching the behavior of index.php's normalizeProxyUrl().
+# Arguments:
+#   $1 - Raw proxy URL
+# Outputs:
+#   Normalized proxy URL
+function normalize_proxy_url() {
+    local p="$1"
+    if [[ "$p" =~ ^[sS][oO][cC][kK][sS]5://(.*)$ ]]; then
+        echo "socks5h://${BASH_REMATCH[1]}"
+    else
+        echo "$p"
+    fi
+}
+
+# Formats an HTTP status code and latency from an upstream probe into a readable badge.
+# Arguments:
+#   $1 - HTTP status code (e.g., 200, 403, 000)
+#   $2 - Request latency in seconds (optional)
+# Returns:
+#   0 if upstream is reachable, 1 if failed/blocked/rate-limited/5xx
+function format_upstream_status() {
+    local code="${1:-000}"
+    local time_s="${2:-}"
+    local time_suffix=""
+    if [ -n "$time_s" ] && [ "$time_s" != "0" ]; then
+        time_suffix=" ${DIM}(${time_s}s)${NC}"
+    fi
+
+    if [ "$code" == "000" ] || [ -z "$code" ]; then
+        echo -e "${RED}FAILED (Connection/Timeout)${NC}${time_suffix}"
+        return 1
+    elif [ "$code" == "403" ]; then
+        echo -e "${RED}BLOCKED (HTTP 403 Forbidden - WAF/IP block)${NC}${time_suffix}"
+        return 1
+    elif [ "$code" == "429" ]; then
+        echo -e "${RED}RATE-LIMITED (HTTP 429 Too Many Requests)${NC}${time_suffix}"
+        return 1
+    elif [[ "$code" =~ ^5[0-9]{2}$ ]]; then
+        echo -e "${RED}UPSTREAM ERROR (HTTP $code)${NC}${time_suffix}"
+        return 1
+    elif [[ "$code" =~ ^[23][0-9]{2}$ ]] || [ "$code" == "404" ] || [ "$code" == "401" ]; then
+        echo -e "${GREEN}REACHABLE (HTTP $code)${NC}${time_suffix}"
+        return 0
+    else
+        echo -e "${YELLOW}HTTP $code${NC}${time_suffix}"
+        return 0
+    fi
+}
+
+# Tests a proxy URL for basic connectivity (exit IP) and optional upstream API reachability.
+# Arguments:
+#   $1 - Proxy URL
+#   $2 - Optional upstream API domain (e.g., api.example.com)
+# Returns:
+#   0 if proxy works (and upstream via proxy is reachable when api_domain is given), 1 otherwise
+function test_proxy_url() {
+    local proxy_url="$1"
+    local api_domain="${2:-}"
+    local curl_bin="${SMARTLINK_CURL_BIN:-curl}"
+
+    if [ -z "$proxy_url" ]; then
+        print_err "Proxy URL cannot be empty."
+        return 1
+    fi
+
+    if ! validate_proxy "$proxy_url"; then
+        print_err "Invalid proxy URL format: $proxy_url"
+        return 1
+    fi
+
+    if ! command -v "$curl_bin" >/dev/null 2>&1; then
+        print_err "curl binary '$curl_bin' not found."
+        return 1
+    fi
+
+    local norm_proxy
+    norm_proxy=$(normalize_proxy_url "$proxy_url")
+
+    print_info "Testing proxy connectivity: $norm_proxy"
+
+    # Test 1: Proxy Connectivity & Exit IP
+    local ip_resp curl_rc
+    ip_resp=$("$curl_bin" -sS --connect-timeout 5 --max-time 10 --proxy "$norm_proxy" -w "\n%{http_code} %{time_total}" "https://api.ipify.org" 2>&1)
+    curl_rc=$?
+
+    local last_line ip_code ip_time exit_ip
+    last_line=$(echo "$ip_resp" | tail -n 1 | tr -d '\r')
+    ip_code=$(echo "$last_line" | awk '{print $1}')
+    ip_time=$(echo "$last_line" | awk '{print $2}')
+    exit_ip=$(echo "$ip_resp" | sed '$d' | tr -d '\r' | xargs)
+
+    if [ $curl_rc -ne 0 ] || [ "$ip_code" != "200" ] || [ -z "$exit_ip" ]; then
+        print_err "Proxy connection FAILED (HTTP ${ip_code:-000}): $ip_resp"
+        return 1
+    fi
+
+    print_msg "Proxy is ALIVE! Exit IP: ${WHITE}${exit_ip}${NC} ${DIM}(${ip_time}s)${NC}"
+
+    # Test 2: Upstream API Domain Comparison
+    if [ -n "$api_domain" ]; then
+        if ! validate_domain "$api_domain"; then
+            print_err "Invalid API domain for upstream test: $api_domain"
+            return 1
+        fi
+
+        print_info "Comparing routes to upstream API (https://${api_domain}/):"
+
+        local p_res p_code p_time p_status p_rc=0
+        p_res=$("$curl_bin" -s -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 5 --max-time 10 --proxy "$norm_proxy" "https://${api_domain}/" 2>/dev/null || echo "000 0")
+        p_code=$(echo "$p_res" | tr -d '\r' | awk '{print $1}')
+        p_time=$(echo "$p_res" | tr -d '\r' | awk '{print $2}')
+        p_status=$(format_upstream_status "$p_code" "$p_time") || p_rc=$?
+
+        local v4_res v4_code v4_time v4_status v4_rc=0
+        v4_res=$("$curl_bin" -s -4 -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 4 --max-time 8 "https://${api_domain}/" 2>/dev/null || echo "000 0")
+        v4_code=$(echo "$v4_res" | tr -d '\r' | awk '{print $1}')
+        v4_time=$(echo "$v4_res" | tr -d '\r' | awk '{print $2}')
+        v4_status=$(format_upstream_status "$v4_code" "$v4_time") || v4_rc=$?
+
+        local v6_res v6_code v6_time v6_status v6_rc=0
+        v6_res=$("$curl_bin" -s -6 -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 4 --max-time 8 "https://${api_domain}/" 2>/dev/null || echo "000 0")
+        v6_code=$(echo "$v6_res" | tr -d '\r' | awk '{print $1}')
+        v6_time=$(echo "$v6_res" | tr -d '\r' | awk '{print $2}')
+        v6_status=$(format_upstream_status "$v6_code" "$v6_time") || v6_rc=$?
+
+        echo -e "      ${DIM}↳ Via Proxy (socks5h) :${NC} $p_status"
+        echo -e "      ${DIM}↳ Direct IPv4         :${NC} $v4_status"
+        echo -e "      ${DIM}↳ Direct IPv6         :${NC} $v6_status"
+
+        if [ $p_rc -ne 0 ]; then
+            if [ "$p_code" == "403" ]; then
+                print_err "Upstream blocked proxy exit IP ($exit_ip) with HTTP 403."
+            else
+                print_err "Upstream is NOT reachable through this proxy (HTTP ${p_code:-000})."
+            fi
+            if [ $v6_rc -eq 0 ] || [ $v4_rc -eq 0 ]; then
+                print_info "Hint: Direct connection works on this server; consider whitelisting proxy IP, changing proxy, or removing proxy."
+            fi
+            return 1
+        fi
+    fi
+
+    return 0
+}
+
+# Tests proxy (or direct upstream connectivity) for a configured SmartLink site.
+# Arguments:
+#   $1 - SmartLink domain name
+# Returns:
+#   0 if connectivity test succeeds, 1 otherwise
+function test_site_proxy() {
+    local domain="$1"
+    local curl_bin="${SMARTLINK_CURL_BIN:-curl}"
+
+    validate_domain "$domain" || {
+        print_err "Invalid domain: $domain"
+        return 1
+    }
+
+    local proxy api
+    proxy=$(get_site_proxy "$domain")
+    api=$(get_site_api "$domain")
+
+    echo -e "  ${WHITE}Site:${NC} ${CYAN}$domain${NC} ${DIM}(API: ${api:-unknown})${NC}"
+
+    if [ -z "$proxy" ]; then
+        print_info "Routing mode: Direct (No Proxy configured)"
+        if [ -z "$api" ] || ! validate_domain "$api"; then
+            print_err "No valid API_DOMAIN found for $domain."
+            return 1
+        fi
+        if ! command -v "$curl_bin" >/dev/null 2>&1; then
+            print_err "curl binary '$curl_bin' not found."
+            return 1
+        fi
+
+        local v4_res v4_code v4_time v4_status v4_rc=0
+        v4_res=$("$curl_bin" -s -4 -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 4 --max-time 8 "https://${api}/" 2>/dev/null || echo "000 0")
+        v4_code=$(echo "$v4_res" | tr -d '\r' | awk '{print $1}')
+        v4_time=$(echo "$v4_res" | tr -d '\r' | awk '{print $2}')
+        v4_status=$(format_upstream_status "$v4_code" "$v4_time") || v4_rc=$?
+
+        local v6_res v6_code v6_time v6_status v6_rc=0
+        v6_res=$("$curl_bin" -s -6 -o /dev/null -w "%{http_code} %{time_total}" --connect-timeout 4 --max-time 8 "https://${api}/" 2>/dev/null || echo "000 0")
+        v6_code=$(echo "$v6_res" | tr -d '\r' | awk '{print $1}')
+        v6_time=$(echo "$v6_res" | tr -d '\r' | awk '{print $2}')
+        v6_status=$(format_upstream_status "$v6_code" "$v6_time") || v6_rc=$?
+
+        echo -e "      ${DIM}↳ Direct IPv4 :${NC} $v4_status"
+        echo -e "      ${DIM}↳ Direct IPv6 :${NC} $v6_status"
+
+        if [ $v4_rc -eq 0 ] || [ $v6_rc -eq 0 ]; then
+            return 0
+        fi
+        return 1
+    fi
+
+    test_proxy_url "$proxy" "$api"
+}
+
+# Tests proxy / upstream connectivity for all installed SmartLink sites.
+function test_all_proxies() {
+    print_info "Testing Proxy & Upstream Connectivity for ALL SmartLink Sites"
+    mapfile -t domains < <(get_smartlink_domains)
+
+    if [ ${#domains[@]} -eq 0 ]; then
+        print_err "No SmartLink sites found."
+        return 1
+    fi
+
+    local passed=0
+    local failed=0
+
+    echo ""
+    draw_line
+    for d in "${domains[@]}"; do
+        if test_site_proxy "$d"; then
+            passed=$((passed + 1))
+        else
+            failed=$((failed + 1))
+        fi
+        echo ""
+    done
+    draw_line
+    print_msg "Proxy Test Summary: $passed passed, $failed failed."
+
+    if [ "$failed" -gt 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Interactive menu to test proxy connectivity for a site, all sites, or a custom proxy URL.
+function test_proxy_menu() {
+    print_info "Test Proxy Connection"
+    mapfile -t domains < <(get_smartlink_domains)
+
+    echo ""
+    local idx=1
+    if [ ${#domains[@]} -gt 0 ]; then
+        echo -e "  ${CYAN}Select a SmartLink site to test, or test a custom proxy:${NC}"
+        for d in "${domains[@]}"; do
+            local p api
+            p=$(get_site_proxy "$d")
+            api=$(get_site_api "$d")
+            if [ -n "$p" ]; then
+                echo -e "  ${WHITE}$idx)${NC} $d ${DIM}(API: $api | Proxy: $p)${NC}"
+            else
+                echo -e "  ${WHITE}$idx)${NC} $d ${DIM}(API: $api | Direct)${NC}"
+            fi
+            idx=$((idx + 1))
+        done
+    else
+        echo -e "  ${YELLOW}No SmartLink sites found; you can test a custom proxy URL.${NC}"
+    fi
+
+    local all_opt=$idx
+    local custom_opt=$((idx + 1))
+    local cancel_opt=$((idx + 2))
+
+    if [ ${#domains[@]} -gt 0 ]; then
+        echo -e "  ${WHITE}$all_opt)${NC} ${CYAN}[Test ALL sites]${NC}"
+    else
+        custom_opt=$idx
+        cancel_opt=$((idx + 1))
+    fi
+    echo -e "  ${WHITE}$custom_opt)${NC} ${YELLOW}[Test a custom proxy URL]${NC}"
+    echo -e "  ${WHITE}$cancel_opt)${NC} ${RED}Cancel${NC}"
+    echo ""
+
+    read -rp "  $(echo -e "${YELLOW}›${NC}") Select an option [1-$cancel_opt]: " CHOICE
+
+    if [ "$CHOICE" == "$cancel_opt" ] || [ "$CHOICE" == "c" ] || [ "$CHOICE" == "C" ]; then
+        print_msg "Aborted."
+        return
+    fi
+
+    if [ ${#domains[@]} -gt 0 ] && { [ "$CHOICE" == "$all_opt" ] || [ "$CHOICE" == "a" ] || [ "$CHOICE" == "A" ]; }; then
+        test_all_proxies
+        return
+    fi
+
+    if [ "$CHOICE" == "$custom_opt" ]; then
+        echo ""
+        echo -e "  ${DIM}Format: socks5://USERNAME:PASSWORD@PROXY_IP:PORT (or http://...)${NC}"
+        read -rp "  $(echo -e "${YELLOW}›${NC}") Enter proxy URL to test: " CUSTOM_PROXY
+        CUSTOM_PROXY=$(echo "$CUSTOM_PROXY" | xargs)
+        if [ -z "$CUSTOM_PROXY" ] || ! validate_proxy "$CUSTOM_PROXY"; then
+            print_err "Invalid proxy URL format."
+            return
+        fi
+        read -rp "  $(echo -e "${YELLOW}›${NC}") Optional target API domain to probe (leave empty to skip): " CUSTOM_API
+        CUSTOM_API=$(echo "$CUSTOM_API" | tr '[:upper:]' '[:lower:]' | xargs)
+        if [ -n "$CUSTOM_API" ] && ! validate_domain "$CUSTOM_API"; then
+            print_err "Invalid API domain format: $CUSTOM_API"
+            return
+        fi
+        echo ""
+        test_proxy_url "$CUSTOM_PROXY" "$CUSTOM_API"
+        return
+    fi
+
+    if ! [[ "$CHOICE" =~ ^[0-9]+$ ]] || [ "$CHOICE" -lt 1 ] || [ "$CHOICE" -gt "${#domains[@]}" ]; then
+        print_err "Invalid selection. Please try again."
+        return
+    fi
+
+    local SELECTED_DOMAIN="${domains[$((CHOICE - 1))]}"
+    echo ""
+    test_site_proxy "$SELECTED_DOMAIN"
+}
+
 # ------------------------------------------------------------------------------
 # SSL Certificate Management & Renewal Functions
 # ------------------------------------------------------------------------------
@@ -2015,6 +2328,14 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             optimize_server_resources
             exit 0
             ;;
+        --test-proxy|test-proxy)
+            if [ -n "$2" ]; then
+                test_proxy_url "$2" "${3:-}"
+            else
+                test_all_proxies
+            fi
+            exit $?
+            ;;
     esac
 
     while true; do
@@ -2061,10 +2382,11 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         echo -e "  ${WHITE}9)${NC}  ${CYAN}Restart Services (Nginx & PHP-FPM)${NC}"
         echo -e "  ${WHITE}10)${NC} ${GREEN}Watchdog & Auto-Healing Service${NC}"
         echo -e "  ${WHITE}11)${NC} ${WHITE}Optimize Server & Nginx Resources${NC}"
-        echo -e "  ${WHITE}12)${NC} ${RED}Exit${NC}"
+        echo -e "  ${WHITE}12)${NC} ${YELLOW}Test Proxy Connection${NC}"
+        echo -e "  ${WHITE}13)${NC} ${RED}Exit${NC}"
         echo ""
         draw_line
-        read -rp "  $(echo -e "${YELLOW}›${NC}") Select an option [1-12]: " OPTION
+        read -rp "  $(echo -e "${YELLOW}›${NC}") Select an option [1-13]: " OPTION
         draw_line
         echo ""
 
@@ -2080,7 +2402,8 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             9) restart_services_menu ;;
             10) manage_watchdog_menu ;;
             11) optimize_server_resources ;;
-            12) echo -e "  ${DIM}Goodbye!${NC}\n"; exit 0 ;;
+            12) test_proxy_menu ;;
+            13) echo -e "  ${DIM}Goodbye!${NC}\n"; exit 0 ;;
             *) print_err "Invalid option. Please try again." ;;
         esac
 

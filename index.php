@@ -148,6 +148,53 @@ function normalizeProxyUrl(string $proxyUrl): string
 }
 
 /**
+ * Builds the ordered list of cURL connection attempts based on whether a proxy is configured.
+ *
+ * @param string $proxyUrl Normalized proxy URL, or empty string when unset.
+ * @return array<int, array{use_proxy: bool, ip_resolve: int, connect_timeout: int, timeout: int}>
+ */
+function buildConnectionAttempts(string $proxyUrl): array
+{
+    if ($proxyUrl !== '') {
+        return [
+            [
+                'use_proxy'       => true,
+                'ip_resolve'      => CURL_IPRESOLVE_V4,
+                'connect_timeout' => 4,
+                'timeout'         => 8,
+            ],
+            [
+                'use_proxy'       => false,
+                'ip_resolve'      => CURL_IPRESOLVE_V4,
+                'connect_timeout' => 3,
+                'timeout'         => 6,
+            ],
+            [
+                'use_proxy'       => false,
+                'ip_resolve'      => CURL_IPRESOLVE_V6,
+                'connect_timeout' => 3,
+                'timeout'         => 6,
+            ],
+        ];
+    }
+
+    return [
+        [
+            'use_proxy'       => false,
+            'ip_resolve'      => CURL_IPRESOLVE_V4,
+            'connect_timeout' => 4,
+            'timeout'         => 7,
+        ],
+        [
+            'use_proxy'       => false,
+            'ip_resolve'      => CURL_IPRESOLVE_V6,
+            'connect_timeout' => 4,
+            'timeout'         => 7,
+        ],
+    ];
+}
+
+/**
  * Fetches JSON data from a given API URL with a 5-minute file-based cache and optional stale fallback.
  *
  * @param string $apiUrl               The full URL of the API endpoint.
@@ -209,41 +256,7 @@ function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false): ?a
         $headersToSend[] = 'X-Real-IP: ' . $clientIp;
     }
 
-    // Build connection attempts:
-    // If PROXY_URL is defined, prioritize the proxy route (Attempt 1) so clients receive instant responses
-    // without suffering through 4-7s dead direct connection timeouts. Falls back to direct IPv4.
-    if ($proxyUrl !== '') {
-        $attempts = [
-            [
-                'use_proxy'       => true,
-                'ip_resolve'      => CURL_IPRESOLVE_V4,
-                'connect_timeout' => 4,
-                'timeout'         => 8,
-            ],
-            [
-                'use_proxy'       => false,
-                'ip_resolve'      => CURL_IPRESOLVE_V4,
-                'connect_timeout' => 3,
-                'timeout'         => 6,
-            ],
-        ];
-    } else {
-        // If no proxy is defined, prioritize Direct IPv4, falling back to Direct IPv6.
-        $attempts = [
-            [
-                'use_proxy'       => false,
-                'ip_resolve'      => CURL_IPRESOLVE_V4,
-                'connect_timeout' => 4,
-                'timeout'         => 7,
-            ],
-            [
-                'use_proxy'       => false,
-                'ip_resolve'      => CURL_IPRESOLVE_V6,
-                'connect_timeout' => 4,
-                'timeout'         => 7,
-            ],
-        ];
-    }
+    $attempts = buildConnectionAttempts($proxyUrl);
 
     foreach ($attempts as $attempt) {
         $ch = curl_init();

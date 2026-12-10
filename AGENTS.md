@@ -35,6 +35,8 @@ This document establishes the architecture, network behaviors, security guidelin
     Bypasses Iranian international censorship, filtering spikes, and dead connection timeouts directly without latency penalty. Any `socks5://` proxy URL is automatically normalized to `socks5h://` (`CURLPROXY_SOCKS5_HOSTNAME`) so upstream hostnames are resolved remotely by the proxy rather than locally on the edge server.
   - **Attempt 2: Direct IPv4 Fallback** (`connect_timeout = 3s`, `timeout = 6s`, `CURL_IPRESOLVE_V4`):
     Ensures connectivity if the upstream proxy server temporarily drops.
+  - **Attempt 3: Direct IPv6 Fallback** (`connect_timeout = 3s`, `timeout = 6s`, `CURL_IPRESOLVE_V6`):
+    Handles cases where both the proxy IPv4 and direct IPv4 routes are blocked (e.g., HTTP 403/WAF) or unreachable while direct IPv6 succeeds.
 - **When `PROXY_URL` is empty**:
   - **Attempt 1: Direct IPv4 First** (`connect_timeout = 4s`, `timeout = 7s`, `CURL_IPRESOLVE_V4`):
     Avoids 5-second IPv6 blackhole hanging in Iranian datacenters and ensures sub-200ms responses under normal conditions.
@@ -58,7 +60,7 @@ This document establishes the architecture, network behaviors, security guidelin
 
 ### E. Multi-Domain Management & Proxy Configuration
 - **SmartLink Domain Isolation**: Only Nginx vhosts with valid SmartLink document roots (containing `config.php` with `API_DOMAIN` or SmartLink `index.php`) are displayed or managed. Non-SmartLink sites (e.g. WordPress, panels, static sites) hosted on the same server are strictly isolated and protected from accidental modification or deletion.
-- **Proxy Management**: Supports per-domain proxy inspection, individual proxy configuration, batch application across all SmartLink domains, and batch proxy removal.
+- **Proxy Management**: Supports per-domain proxy inspection, individual proxy configuration, batch application across all SmartLink domains, batch proxy removal, and live proxy/upstream diagnostics via Option 12 ("Test Proxy Connection") or `install.sh --test-proxy`.
 - **Bulk Source Updates**: Supports updating single sites or all SmartLink sites simultaneously. Downloads the GitHub release archive once into a temporary staging area to maximize speed, validates domains, safely replaces source files while strictly preserving existing `cache/` (preventing cache loss for active subscriptions) and restoring `config.php` (`API_DOMAIN`, `APP_DEBUG`, `PROXY_URL`), reloads PHP-FPM OPcache, and enforces standard directory/cache permissions (755 / 777).
 - **Cache & Security Management**: Supports per-site and bulk cache clearing across all domains with live file count detection. Site creation includes HTTP/2 multiplexing, TLS session caching, and hardened security headers (`X-Content-Type-Options`, `X-Frame-Options`, `X-XSS-Protection`).
 
