@@ -31,12 +31,14 @@ This document establishes the architecture, network behaviors, security guidelin
 
 ### A. Network Connection Hierarchy
 - **When `PROXY_URL` is configured in `config.php`**:
-  - **Attempt 1: Proxy First over IPv4** (`connect_timeout = 4s`, `timeout = 8s`, `CURL_IPRESOLVE_V4`):
+  - **Attempt 1: Proxy First over IPv4 (`socks5h://` remote DNS)** (`connect_timeout = 4s`, `timeout = 8s`, `CURL_IPRESOLVE_V4`):
     Bypasses Iranian international censorship, filtering spikes, and dead connection timeouts directly without latency penalty. Any `socks5://` proxy URL is automatically normalized to `socks5h://` (`CURLPROXY_SOCKS5_HOSTNAME`) so upstream hostnames are resolved remotely by the proxy rather than locally on the edge server.
-  - **Attempt 2: Direct IPv4 Fallback** (`connect_timeout = 3s`, `timeout = 6s`, `CURL_IPRESOLVE_V4`):
+  - **Attempt 2 (for `socks5h://` proxies): Proxy with Local IPv4 Resolution (`socks5://`)** (`connect_timeout = 3s`, `timeout = 7s`, `CURL_IPRESOLVE_V4`, `CURLPROXY_SOCKS5`):
+    Handles dual-stack upstream SOCKS5 proxies whose remote DNS selects an IPv6 exit that is blocked (e.g., HTTP 403/WAF), forcing the proxy hop to use IPv4.
+  - **Attempt 3: Direct IPv4 Fallback** (`connect_timeout = 3s`, `timeout = 6s`, `CURL_IPRESOLVE_V4`):
     Ensures connectivity if the upstream proxy server temporarily drops.
-  - **Attempt 3: Direct IPv6 Fallback** (`connect_timeout = 3s`, `timeout = 6s`, `CURL_IPRESOLVE_V6`):
-    Handles cases where both the proxy IPv4 and direct IPv4 routes are blocked (e.g., HTTP 403/WAF) or unreachable while direct IPv6 succeeds.
+  - **Attempt 4: Direct IPv6 Fallback** (`connect_timeout = 3s`, `timeout = 6s`, `CURL_IPRESOLVE_V6`):
+    Handles cases where both the proxy and direct IPv4 routes are blocked (e.g., HTTP 403/WAF) or unreachable while direct IPv6 succeeds.
 - **When `PROXY_URL` is empty**:
   - **Attempt 1: Direct IPv4 First** (`connect_timeout = 4s`, `timeout = 7s`, `CURL_IPRESOLVE_V4`):
     Avoids 5-second IPv6 blackhole hanging in Iranian datacenters and ensures sub-200ms responses under normal conditions.

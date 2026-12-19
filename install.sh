@@ -212,34 +212,87 @@ EOF
     # 5. Nginx Dedicated Tuning Snippet (conf.d)
     local nginx_conf_d="${SMARTLINK_NGINX_CONFD:-/etc/nginx/conf.d}"
     [ -d "$nginx_conf_d" ] || mkdir -p "$nginx_conf_d" 2>/dev/null || true
+    local tuning_file="$nginx_conf_d/smartlink-tuning.conf"
+    local tuning_had_backup=0
+    local tuning_failed=0
     if [ -d "$nginx_conf_d" ]; then
-        cat > "$nginx_conf_d/smartlink-tuning.conf" <<EOF
-# SmartLink High-Traffic & Anti-Crash Tuning
-server_names_hash_bucket_size 128;
-client_max_body_size 16M;
-client_body_buffer_size 128k;
-client_header_buffer_size 4k;
-large_client_header_buffers 4 16k;
+        if [ -f "$tuning_file" ]; then
+            cp -p "$tuning_file" "$tuning_file.smartlink.bak" 2>/dev/null && tuning_had_backup=1 || true
+        fi
 
-reset_timedout_connection on;
-client_body_timeout 15;
-client_header_timeout 15;
-send_timeout 15;
+        # Collect existing active (uncommented) directives in nginx.conf and other conf.d/*.conf
+        # to prevent fatal "[emerg] ... directive is duplicate" errors on Nginx reload/reboot.
+        local existing_conf_files=()
+        if [ -f "$nginx_main" ]; then
+            existing_conf_files+=("$nginx_main")
+        fi
+        local other_conf
+        for other_conf in "$nginx_conf_d"/*.conf; do
+            if [ -f "$other_conf" ] && [ "$other_conf" != "$tuning_file" ]; then
+                existing_conf_files+=("$other_conf")
+            fi
+        done
 
-fastcgi_buffers 16 16k;
-fastcgi_buffer_size 32k;
-fastcgi_busy_buffers_size 64k;
-fastcgi_temp_file_write_size 64k;
-fastcgi_connect_timeout 60s;
-fastcgi_send_timeout 60s;
-fastcgi_read_timeout 60s;
-EOF
-        chmod 644 "$nginx_conf_d/smartlink-tuning.conf" 2>/dev/null || true
-        print_msg "Nginx FastCGI buffer and timeout profiles configured."
+        local tuning_directives=(
+            "server_names_hash_bucket_size 128;"
+            "client_max_body_size 16M;"
+            "client_body_buffer_size 128k;"
+            "client_header_buffer_size 4k;"
+            "large_client_header_buffers 4 16k;"
+            "reset_timedout_connection on;"
+            "client_body_timeout 15;"
+            "client_header_timeout 15;"
+            "send_timeout 15;"
+            "fastcgi_buffers 16 16k;"
+            "fastcgi_buffer_size 32k;"
+            "fastcgi_busy_buffers_size 64k;"
+            "fastcgi_temp_file_write_size 64k;"
+            "fastcgi_connect_timeout 60s;"
+            "fastcgi_send_timeout 60s;"
+            "fastcgi_read_timeout 60s;"
+        )
+
+        {
+            echo "# SmartLink High-Traffic & Anti-Crash Tuning"
+            local line dir_name
+            for line in "${tuning_directives[@]}"; do
+                dir_name="${line%% *}"
+                if [ ${#existing_conf_files[@]} -gt 0 ] && grep -qE "^[[:space:]]*${dir_name}[[:space:]]+" "${existing_conf_files[@]}" 2>/dev/null; then
+                    echo "# Skipped (already defined elsewhere): $line"
+                else
+                    echo "$line"
+                fi
+            done
+        } > "$tuning_file"
+        chmod 644 "$tuning_file" 2>/dev/null || true
+
+        if command -v nginx >/dev/null 2>&1; then
+            local nginx_test_out
+            if ! nginx_test_out=$(nginx -t 2>&1); then
+                print_err "Nginx config test failed after writing smartlink-tuning.conf; rolling back."
+                echo "$nginx_test_out" | sed 's/^/     /'
+                if [ $tuning_had_backup -eq 1 ]; then
+                    cp -p "$tuning_file.smartlink.bak" "$tuning_file" 2>/dev/null || true
+                    rm -f "$tuning_file.smartlink.bak" 2>/dev/null || true
+                else
+                    rm -f "$tuning_file" 2>/dev/null || true
+                fi
+                tuning_failed=1
+            else
+                rm -f "$tuning_file.smartlink.bak" 2>/dev/null || true
+                print_msg "Nginx FastCGI buffer and timeout profiles configured."
+            fi
+        else
+            rm -f "$tuning_file.smartlink.bak" 2>/dev/null || true
+            print_msg "Nginx FastCGI buffer and timeout profiles configured."
+        fi
     fi
 
     # 6. Apply changes
     reload_php_fpm
+    if [ $tuning_failed -eq 1 ]; then
+        return 1
+    fi
     if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
         systemctl reload nginx 2>/dev/null || true
     fi
@@ -384,6 +437,10 @@ server {
     listen [::]:80;
     server_name $DOMAIN;
     access_log off;
+    location ^~ /.well-known/acme-challenge/ {
+        root $DOC_ROOT;
+        allow all;
+    }
     location / {
         rewrite ^ https://\$host\$request_uri? permanent;
     }
@@ -438,6 +495,10 @@ server {
         log_not_found off;
     }
     
+    location ^~ /.well-known/acme-challenge/ {
+        allow all;
+    }
+
     location ~ /\. {
         deny all;
     }

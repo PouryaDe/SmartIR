@@ -150,32 +150,50 @@ function normalizeProxyUrl(string $proxyUrl): string
 /**
  * Builds the ordered list of cURL connection attempts based on whether a proxy is configured.
  *
+ * When a SOCKS5 hostname proxy (`socks5h://`) is configured, a second proxied attempt using
+ * local IPv4 resolution (`socks5://` / `CURLPROXY_SOCKS5`) is included so dual-stack upstream
+ * proxies whose IPv6 exit is blocked (e.g. HTTP 403) fall back cleanly to their IPv4 exit.
+ *
  * @param string $proxyUrl Normalized proxy URL, or empty string when unset.
- * @return array<int, array{use_proxy: bool, ip_resolve: int, connect_timeout: int, timeout: int}>
+ * @return array<int, array{use_proxy: bool, proxy_ipv4_resolve?: bool, ip_resolve: int, connect_timeout: int, timeout: int}>
  */
 function buildConnectionAttempts(string $proxyUrl): array
 {
     if ($proxyUrl !== '') {
-        return [
+        $attempts = [
             [
-                'use_proxy'       => true,
-                'ip_resolve'      => CURL_IPRESOLVE_V4,
-                'connect_timeout' => 4,
-                'timeout'         => 8,
-            ],
-            [
-                'use_proxy'       => false,
-                'ip_resolve'      => CURL_IPRESOLVE_V4,
-                'connect_timeout' => 3,
-                'timeout'         => 6,
-            ],
-            [
-                'use_proxy'       => false,
-                'ip_resolve'      => CURL_IPRESOLVE_V6,
-                'connect_timeout' => 3,
-                'timeout'         => 6,
+                'use_proxy'          => true,
+                'proxy_ipv4_resolve' => false,
+                'ip_resolve'         => CURL_IPRESOLVE_V4,
+                'connect_timeout'    => 4,
+                'timeout'            => 8,
             ],
         ];
+
+        if (str_starts_with($proxyUrl, 'socks5h://')) {
+            $attempts[] = [
+                'use_proxy'          => true,
+                'proxy_ipv4_resolve' => true,
+                'ip_resolve'         => CURL_IPRESOLVE_V4,
+                'connect_timeout'    => 3,
+                'timeout'            => 7,
+            ];
+        }
+
+        $attempts[] = [
+            'use_proxy'       => false,
+            'ip_resolve'      => CURL_IPRESOLVE_V4,
+            'connect_timeout' => 3,
+            'timeout'         => 6,
+        ];
+        $attempts[] = [
+            'use_proxy'       => false,
+            'ip_resolve'      => CURL_IPRESOLVE_V6,
+            'connect_timeout' => 3,
+            'timeout'         => 6,
+        ];
+
+        return $attempts;
     }
 
     return [
@@ -291,11 +309,17 @@ function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false): ?a
         curl_setopt($ch, CURLOPT_HTTPHEADER, $headersToSend);
 
         if ($attempt['use_proxy'] && $proxyUrl !== '') {
-            curl_setopt($ch, CURLOPT_PROXY, $proxyUrl);
-            if (str_starts_with($proxyUrl, 'socks5h://')) {
-                curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_SOCKS5_HOSTNAME);
-            } elseif (stripos($proxyUrl, 'http://') === 0 || stripos($proxyUrl, 'https://') === 0) {
-                curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_HTTP);
+            if (!empty($attempt['proxy_ipv4_resolve']) && str_starts_with($proxyUrl, 'socks5h://')) {
+                $localDnsProxyUrl = 'socks5://' . substr($proxyUrl, strlen('socks5h://'));
+                curl_setopt($ch, CURLOPT_PROXY, $localDnsProxyUrl);
+                curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_SOCKS5);
+            } else {
+                curl_setopt($ch, CURLOPT_PROXY, $proxyUrl);
+                if (str_starts_with($proxyUrl, 'socks5h://')) {
+                    curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_SOCKS5_HOSTNAME);
+                } elseif (stripos($proxyUrl, 'http://') === 0 || stripos($proxyUrl, 'https://') === 0) {
+                    curl_setopt($ch, CURLOPT_PROXYTYPE, CURLPROXY_HTTP);
+                }
             }
         }
 
