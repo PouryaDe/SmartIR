@@ -213,19 +213,270 @@ function buildConnectionAttempts(string $proxyUrl): array
 }
 
 /**
- * Fetches JSON data from a given API URL with a 5-minute file-based cache and optional stale fallback.
+ * Writes a cache file atomically (temp file + chmod + rename) so concurrent
+ * readers never observe truncated/empty JSON payloads.
  *
- * @param string $apiUrl               The full URL of the API endpoint.
- * @param bool   $allowStaleOnFailure  If true, returns stale cached data (up to 24h old) on network/server failures.
- * @return array|null Returns decoded array on success, or null on failure.
+ * @param string $targetPath Destination cache file path.
+ * @param string $contents   Serialized payload to write.
+ * @return bool True on success, false on failure.
  */
-function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false): ?array
+function writeCacheFileAtomic(string $targetPath, string $contents): bool
 {
-    $userAgent     = str_replace(["\r", "\n"], '', $_SERVER['HTTP_USER_AGENT'] ?? 'PHP-API-Client');
-    $cacheDir      = __DIR__ . '/cache/';
-    $cacheFile     = $cacheDir . hash('sha256', $apiUrl . '_' . $userAgent) . '_v2.json';
-    $cacheLifetime = 300;   // 5 minutes fresh cache
-    $staleLifetime = 86400; // 24 hours fallback retention for network disruptions
+    $dir = dirname($targetPath);
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true)) {
+        return false;
+    }
+
+    $tmpPath = @tempnam($dir, '.smartlink_');
+    if ($tmpPath === false) {
+        return false;
+    }
+
+    if (@file_put_contents($tmpPath, $contents) === false) {
+        @unlink($tmpPath);
+        return false;
+    }
+
+    @chmod($tmpPath, 0644);
+    if (!@rename($tmpPath, $targetPath)) {
+        @unlink($tmpPath);
+        return false;
+    }
+
+    return true;
+}
+
+/**
+ * Strips leading UTF-8 BOM and blank/YAML-comment lines to inspect payload structure.
+ *
+ * @param string $text Raw or decoded config text.
+ * @return string Trimmed text starting at the first substantive line.
+ */
+function stripConfigPreamble(string $text): string
+{
+    if (str_starts_with($text, "\xEF\xBB\xBF")) {
+        $text = substr($text, 3);
+    }
+
+    $lines = preg_split('/\r\n|\r|\n/', $text) ?: [];
+    $startIndex = 0;
+    $count = count($lines);
+    while ($startIndex < $count) {
+        $line = ltrim($lines[$startIndex]);
+        if ($line === '' || str_starts_with($line, '#')) {
+            $startIndex++;
+            continue;
+        }
+        break;
+    }
+
+    return ltrim(implode("\n", array_slice($lines, $startIndex)));
+}
+
+/**
+ * Detects whether text looks like a Clash/Mihomo YAML configuration.
+ *
+ * @param string $trimmedSubstantive Text already passed through stripConfigPreamble().
+ * @return bool True when common top-level Clash YAML keys are present.
+ */
+function looksLikeClashYaml(string $trimmedSubstantive): bool
+{
+    return (bool) preg_match(
+        '/^(?:proxies|proxy-groups|rule-providers|rules|port|mixed-port|socks-port|redir-port|tproxy-port|allow-lan|mode|external-controller|dns|log-level|ipv6|secret|bind-address)\s*:/i',
+        $trimmedSubstantive
+    );
+}
+
+/**
+ * Detects whether text contains at least one known proxy protocol URI line.
+ *
+ * @param string $text Raw or decoded config text.
+ * @return bool True when a line starts with a recognized VPN URI scheme.
+ */
+function containsProxyUriScheme(string $text): bool
+{
+    return (bool) preg_match(
+        '/^(?:vless|vmess|trojan|ss|ssr|hysteria2?|hy2|tuic|wireguard|wg|socks5?|snell|anytls|juicity|naive\+(?:https|quic)):\/\//im',
+        $text
+    );
+}
+
+/**
+ * Detects the subscription payload format so cross-User-Agent fallback cache
+ * never serves an incompatible format (e.g. Clash YAML to a URI-list client).
+ *
+ * @param string $configs Raw subscription config string (plaintext or base64).
+ * @return string One of 'uri', 'clash', 'singbox', 'other', or '' when empty.
+ */
+function detectConfigFormat(string $configs): string
+{
+    $configs = trim($configs);
+    if (str_starts_with($configs, "\xEF\xBB\xBF")) {
+        $configs = ltrim(substr($configs, 3));
+    }
+    if ($configs === '') {
+        return '';
+    }
+
+    if (!containsProxyUriScheme($configs) && !looksLikeClashYaml(stripConfigPreamble($configs)) && !str_starts_with($configs, '{')) {
+        if (preg_match('/^[A-Za-z0-9+\/=\r\n]+$/', $configs)) {
+            $decoded = base64_decode($configs, true);
+            if ($decoded !== false) {
+                $decodedSubstantive = stripConfigPreamble($decoded);
+                if (
+                    containsProxyUriScheme($decoded) ||
+                    str_starts_with($decodedSubstantive, '{') ||
+                    looksLikeClashYaml($decodedSubstantive)
+                ) {
+                    $configs = $decoded;
+                }
+            }
+        }
+    }
+
+    $substantive = stripConfigPreamble($configs);
+    if (str_starts_with($substantive, '{')) {
+        return 'singbox';
+    }
+    if (looksLikeClashYaml($substantive)) {
+        return 'clash';
+    }
+    if (containsProxyUriScheme($substantive)) {
+        return 'uri';
+    }
+
+    return 'other';
+}
+
+/**
+ * Determines the expected subscription payload format for a non-browser client User-Agent.
+ *
+ * @param string $userAgent Client User-Agent header.
+ * @return string One of 'uri', 'clash', or 'singbox'.
+ */
+function detectRequestedConfigFormat(string $userAgent): string
+{
+    $ua = strtolower($userAgent);
+    if (str_contains($ua, 'clash') || str_contains($ua, 'mihomo') || str_contains($ua, 'stash')) {
+        return 'clash';
+    }
+    if (str_contains($ua, 'sing-box') || str_contains($ua, 'singbox')) {
+        return 'singbox';
+    }
+
+    return 'uri';
+}
+
+/**
+ * Checks whether an upstream HTTP response is a definitive JSON 404/410
+ * (e.g. {"error":"Config not found"}) rather than a proxy/CDN error page.
+ *
+ * @param int    $httpCode    HTTP status code returned by upstream.
+ * @param string $response    Raw response body.
+ * @param string $contentType Optional Content-Type response header value.
+ * @return bool True when retries should stop immediately as not found.
+ */
+function isDefinitiveNotFoundResponse(int $httpCode, string $response, string $contentType = ''): bool
+{
+    if ($httpCode !== 404 && $httpCode !== 410) {
+        return false;
+    }
+
+    if ($contentType !== '' && stripos($contentType, 'json') === false) {
+        return false;
+    }
+
+    $clean = trim($response);
+    if (str_starts_with($clean, "\xEF\xBB\xBF")) {
+        $clean = ltrim(substr($clean, 3));
+    }
+    if ($clean === '') {
+        return false;
+    }
+
+    $decoded = json_decode($clean, true);
+    if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+        return false;
+    }
+
+    foreach (['error', 'message', 'detail'] as $field) {
+        if (isset($decoded[$field]) && is_string($decoded[$field]) && trim($decoded[$field]) !== '') {
+            return true;
+        }
+    }
+
+    return array_key_exists('is_valid', $decoded) && $decoded['is_valid'] === false;
+}
+
+/**
+ * Returns a short, credential-free label for a connection attempt.
+ *
+ * @param array{use_proxy: bool, proxy_ipv4_resolve?: bool, ip_resolve: int} $attempt
+ * @return string Label such as 'proxy_h', 'proxy_v4', 'direct_v4', or 'direct_v6'.
+ */
+function getAttemptLabel(array $attempt): string
+{
+    if (!empty($attempt['use_proxy'])) {
+        return !empty($attempt['proxy_ipv4_resolve']) ? 'proxy_v4' : 'proxy_h';
+    }
+
+    return ($attempt['ip_resolve'] ?? CURL_IPRESOLVE_V4) === CURL_IPRESOLVE_V6 ? 'direct_v6' : 'direct_v4';
+}
+
+/**
+ * Formats a concise single-line diagnostic log entry for failed upstream fetches.
+ * Masks subscription identifier segments, strips query strings, redacts embedded
+ * URL credentials, and removes control characters.
+ *
+ * @param string             $apiUrl         Upstream API URL.
+ * @param array<int, string> $attemptResults Per-attempt outcomes (e.g. 'proxy_h:http403').
+ * @param string             $outcome        Final outcome ('error', 'stale_hit', 'fallback_hit').
+ * @return string Safe single-line log message.
+ */
+function formatUpstreamFailureLog(string $apiUrl, array $attemptResults, string $outcome = 'error'): string
+{
+    $path = parse_url($apiUrl, PHP_URL_PATH);
+    $rawPath = is_string($path) && $path !== '' ? $path : '/';
+    $rawPath = str_replace(["\r", "\n", "\0"], '', $rawPath);
+
+    // Hash identifier segment after /api/ so active bearer subscription IDs never leak into logs
+    $maskedPath = preg_replace_callback('/(\/api\/)([^\/]+)/i', function (array $m): string {
+        return $m[1] . substr(hash('sha256', $m[2]), 0, 8);
+    }, $rawPath) ?? '/';
+
+    $summary = str_replace(["\r", "\n", "\0"], '', implode(',', $attemptResults));
+    $summary = preg_replace('/:\/\/[^@\s\/]+@/', '://***@', $summary) ?? $summary;
+    $safeOutcome = preg_replace('/[^a-z0-9_]/i', '', $outcome) ?: 'error';
+
+    return "[SmartLink] upstream_failed path={$maskedPath} outcome={$safeOutcome} attempts={$summary}";
+}
+
+/**
+ * Fetches JSON data from a given API URL with a 5-minute file-based cache,
+ * optional 24-hour stale fallback (UA-specific first, then format-safe cross-UA),
+ * and a 5-minute negative cache for definitive upstream 404/410 responses.
+ *
+ * @param string     $apiUrl              The full URL of the API endpoint.
+ * @param bool       $allowStaleOnFailure If true, returns stale cached data (up to 24h old) on network/server failures.
+ * @param array|null $meta                Optional output metadata ('status', 'http_code').
+ * @return array|null Returns decoded array on success, or null on failure / not found.
+ */
+function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false, ?array &$meta = null): ?array
+{
+    $meta                  = ['status' => 'error', 'http_code' => 0];
+    $userAgent             = str_replace(["\r", "\n"], '', $_SERVER['HTTP_USER_AGENT'] ?? 'PHP-API-Client');
+    $acceptHeader          = str_replace(["\r", "\n"], '', $_SERVER['HTTP_ACCEPT'] ?? 'application/json');
+    $cacheDir              = __DIR__ . '/cache/';
+    $cacheFile             = $cacheDir . hash('sha256', $apiUrl . '_' . $userAgent) . '_v2.json';
+    $notFoundCacheFile     = $cacheDir . hash('sha256', $apiUrl) . '_notfound.json';
+    $cacheLifetime         = 300;   // 5 minutes fresh cache
+    $negativeCacheLifetime = 300;   // 5 minutes negative cache for definitive 404/410
+    $staleLifetime         = 86400; // 24 hours fallback retention for network disruptions
+    $isBrowserClient       = isWebBrowser($userAgent, $acceptHeader);
+    $requestedFormat       = $isBrowserClient ? '' : detectRequestedConfigFormat($userAgent);
+    $fallbackCacheFile     = $requestedFormat !== ''
+        ? $cacheDir . hash('sha256', $apiUrl) . '_fallback_' . $requestedFormat . '.json'
+        : '';
 
     // Garbage Collection: Clean up expired cache files (5% probability to avoid performance issues)
     if (random_int(1, 20) === 1 && is_dir($cacheDir)) {
@@ -234,7 +485,15 @@ function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false): ?a
             $now = time();
             $deleted = 0;
             foreach ($files as $file) {
-                if (is_file($file) && ($now - (filemtime($file) ?: 0)) >= $staleLifetime) {
+                if (!is_file($file)) {
+                    continue;
+                }
+                $mtime = @filemtime($file);
+                if ($mtime === false) {
+                    continue;
+                }
+                $ttl = str_ends_with($file, '_notfound.json') ? $negativeCacheLifetime : $staleLifetime;
+                if (($now - $mtime) >= $ttl) {
                     @unlink($file);
                     if (++$deleted >= 50) {
                         break;
@@ -245,24 +504,40 @@ function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false): ?a
     }
 
     $staleCached = null;
-    if (file_exists($cacheFile)) {
-        $fileMtime = filemtime($cacheFile) ?: 0;
-        $fileAge   = time() - $fileMtime;
-        $cached    = json_decode((string) file_get_contents($cacheFile), true);
-
-        if (json_last_error() === JSON_ERROR_NONE && isset($cached['headers'], $cached['body'])) {
-            if ($fileAge < $cacheLifetime) {
-                return $cached;
-            }
-            if ($fileAge < $staleLifetime) {
-                $staleCached = $cached;
+    $cacheMtime  = @filemtime($cacheFile);
+    if ($cacheMtime !== false) {
+        $fileAge = time() - $cacheMtime;
+        $rawCached = @file_get_contents($cacheFile);
+        if ($rawCached !== false) {
+            $cached = json_decode($rawCached, true);
+            if (json_last_error() === JSON_ERROR_NONE && isset($cached['headers'], $cached['body'])) {
+                if ($fileAge < $cacheLifetime) {
+                    $meta = ['status' => 'cache_hit', 'http_code' => 200];
+                    return $cached;
+                }
+                if ($fileAge < $staleLifetime) {
+                    $staleCached = $cached;
+                }
             }
         }
     }
 
-    $proxyUrl     = defined('PROXY_URL') ? normalizeProxyUrl((string) PROXY_URL) : '';
-    $acceptHeader = str_replace(["\r", "\n"], '', $_SERVER['HTTP_ACCEPT'] ?? 'application/json');
-    $clientIp     = getClientIp();
+    // Check short-lived negative cache for definitive upstream 404/410 responses
+    $nfMtime = @filemtime($notFoundCacheFile);
+    if ($nfMtime !== false) {
+        $nfAge = time() - $nfMtime;
+        if ($nfAge < $negativeCacheLifetime) {
+            $rawNf  = @file_get_contents($notFoundCacheFile);
+            $nfData = $rawNf !== false ? json_decode($rawNf, true) : null;
+            $nfCode = (is_array($nfData) && (($nfData['http_code'] ?? 404) === 410)) ? 410 : 404;
+            $meta   = ['status' => 'not_found', 'http_code' => $nfCode];
+            return null;
+        }
+        @unlink($notFoundCacheFile);
+    }
+
+    $proxyUrl = defined('PROXY_URL') ? normalizeProxyUrl((string) PROXY_URL) : '';
+    $clientIp = getClientIp();
 
     $headersToSend = [
         'Accept: ' . $acceptHeader,
@@ -274,11 +549,14 @@ function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false): ?a
         $headersToSend[] = 'X-Real-IP: ' . $clientIp;
     }
 
-    $attempts = buildConnectionAttempts($proxyUrl);
+    $attempts       = buildConnectionAttempts($proxyUrl);
+    $attemptResults = [];
+    $lastHttpCode   = 0;
 
     foreach ($attempts as $attempt) {
         $ch = curl_init();
         if ($ch === false) {
+            $attemptResults[] = getAttemptLabel($attempt) . ':init_fail';
             continue;
         }
 
@@ -323,10 +601,16 @@ function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false): ?a
             }
         }
 
-        $response = curl_exec($ch);
-        $errno    = curl_errno($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $response    = curl_exec($ch);
+        $errno       = curl_errno($ch);
+        $httpCode    = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $contentType = (string) curl_getinfo($ch, CURLINFO_CONTENT_TYPE);
+        $curlError   = $errno ? curl_error($ch) : '';
         curl_close($ch);
+
+        if ($httpCode > 0) {
+            $lastHttpCode = $httpCode;
+        }
 
         if (!$errno && $httpCode === 200 && $response) {
             // Strip UTF-8 BOM if present
@@ -343,23 +627,87 @@ function fetchJsonFromUrl(string $apiUrl, bool $allowStaleOnFailure = false): ?a
                     'headers' => $responseHeaders,
                     'body'    => $data
                 ];
-                if (!is_dir($cacheDir)) {
-                    @mkdir($cacheDir, 0775, true);
-                }
                 $encoded = json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
                 if ($encoded !== false) {
-                    file_put_contents($cacheFile, $encoded, LOCK_EX);
+                    writeCacheFileAtomic($cacheFile, $encoded);
+
+                    // Write format-scoped cross-UA fallback cache for valid subscriptions
+                    if (!empty($data['is_valid']) && is_string($data['configs'] ?? null)) {
+                        $configFormat = detectConfigFormat($data['configs']);
+                        if (in_array($configFormat, ['uri', 'clash', 'singbox'], true)) {
+                            $sharedFallbackFile = $cacheDir . hash('sha256', $apiUrl) . '_fallback_' . $configFormat . '.json';
+                            writeCacheFileAtomic($sharedFallbackFile, $encoded);
+                        }
+                    }
                 }
+                if (file_exists($notFoundCacheFile)) {
+                    @unlink($notFoundCacheFile);
+                }
+                $meta = ['status' => 'live_ok', 'http_code' => 200];
                 return $result;
+            }
+            $attemptResults[] = getAttemptLabel($attempt) . ':bad_json';
+            continue;
+        }
+
+        // Stop retrying immediately when upstream returns a definitive JSON 404/410
+        if (!$errno && is_string($response) && isDefinitiveNotFoundResponse($httpCode, $response, $contentType)) {
+            $nfPayload = json_encode(['http_code' => $httpCode]);
+            if ($nfPayload !== false) {
+                writeCacheFileAtomic($notFoundCacheFile, $nfPayload);
+            }
+            $meta = ['status' => 'not_found', 'http_code' => $httpCode];
+            return null;
+        }
+
+        if ($errno) {
+            $shortErr = str_replace(["\r", "\n", "\0", ','], ' ', $curlError);
+            $shortErr = preg_replace('/:\/\/[^@\s\/]+@/', '://***@', $shortErr) ?? $shortErr;
+            $shortErr = substr($shortErr, 0, 60);
+            $attemptResults[] = getAttemptLabel($attempt) . ":errno{$errno}" . ($shortErr !== '' ? "({$shortErr})" : '');
+        } else {
+            $attemptResults[] = getAttemptLabel($attempt) . ":http{$httpCode}";
+        }
+    }
+
+    // All upstream attempts failed: fall back to stale cache if requested
+    if ($allowStaleOnFailure) {
+        if ($staleCached !== null) {
+            if (!defined('PHPUNIT_RUNNING') && !empty($attemptResults)) {
+                error_log(formatUpstreamFailureLog($apiUrl, $attemptResults, 'stale_hit'));
+            }
+            $meta = ['status' => 'stale_hit', 'http_code' => $lastHttpCode];
+            return $staleCached;
+        }
+
+        // Cross-UA format-safe fallback cache for non-browser VPN clients
+        if ($fallbackCacheFile !== '') {
+            $fbMtime = @filemtime($fallbackCacheFile);
+            if ($fbMtime !== false && (time() - $fbMtime) < $staleLifetime) {
+                $rawFb = @file_get_contents($fallbackCacheFile);
+                if ($rawFb !== false) {
+                    $fbCached = json_decode($rawFb, true);
+                    if (
+                        json_last_error() === JSON_ERROR_NONE
+                        && isset($fbCached['headers'], $fbCached['body'])
+                        && !empty($fbCached['body']['is_valid'])
+                    ) {
+                        if (!defined('PHPUNIT_RUNNING') && !empty($attemptResults)) {
+                            error_log(formatUpstreamFailureLog($apiUrl, $attemptResults, 'fallback_hit'));
+                        }
+                        $meta = ['status' => 'fallback_hit', 'http_code' => $lastHttpCode];
+                        return $fbCached;
+                    }
+                }
             }
         }
     }
 
-    // Both direct and proxy failed: fall back to stale cache if requested
-    if ($allowStaleOnFailure && $staleCached !== null) {
-        return $staleCached;
+    if (!defined('PHPUNIT_RUNNING') && !empty($attemptResults)) {
+        error_log(formatUpstreamFailureLog($apiUrl, $attemptResults, 'error'));
     }
 
+    $meta = ['status' => 'error', 'http_code' => $lastHttpCode];
     return null;
 }
 
@@ -531,7 +879,8 @@ HTML;
 function processSubscription(string $url, string $apiUrl): void
 {
     // Enable allowStaleOnFailure so temporary network hiccups or filtering spikes don't drop configs
-    $apiResult = fetchJsonFromUrl($apiUrl, true);
+    $fetchMeta = null;
+    $apiResult = fetchJsonFromUrl($apiUrl, true, $fetchMeta);
 
     if ($apiResult !== null && !empty($apiResult['body']['is_valid'])) {
         // Valid VPN client: send specific allowed headers from API
@@ -557,12 +906,20 @@ function processSubscription(string $url, string $apiUrl): void
         return;
     }
 
-    // If API fetch completely failed and no cache was found:
+    // If API fetch returned nothing (no cache hit and live fetch failed or confirmed not found):
     if ($apiResult === null) {
         $userAgent = (string) ($_SERVER['HTTP_USER_AGENT'] ?? '');
         $accept    = (string) ($_SERVER['HTTP_ACCEPT'] ?? '');
 
         if (!isWebBrowser($userAgent, $accept)) {
+            if (($fetchMeta['status'] ?? '') === 'not_found') {
+                $statusCode = (($fetchMeta['http_code'] ?? 404) === 410) ? 410 : 404;
+                http_response_code($statusCode);
+                header('Content-Type: text/plain; charset=UTF-8');
+                echo "Error {$statusCode}: Subscription not found.";
+                return;
+            }
+
             // Return 502 to VPN clients and API consumers so apps DO NOT delete existing configs
             http_response_code(502);
             header('Content-Type: text/plain; charset=UTF-8');

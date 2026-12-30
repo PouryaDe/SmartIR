@@ -52,12 +52,14 @@ This document establishes the architecture, network behaviors, security guidelin
 
 ### C. Stale-if-Error Cache Policy
 - **Fresh Cache Lifetime**: 300 seconds (5 minutes). Within this window, responses are served directly from disk without outbound requests.
-- **Stale Cache Retention**: 86400 seconds (24 hours). If upstream API requests fail due to filtering, timeouts, or server errors, stale cache is served to ensure uninterrupted connectivity.
-- **Garbage Collection**: Probabilistic (5% on requests), unlinks cache files older than 24 hours.
+- **Stale Cache Retention**: 86400 seconds (24 hours). If upstream API requests fail due to filtering, timeouts, or server errors, UA-specific stale cache is served first, followed by a format-scoped cross-UA fallback cache (`_fallback_<format>.json` for `uri`, `clash`, or `singbox`) for non-browser VPN clients.
+- **Negative Cache (404/410)**: Definitive JSON `404`/`410` responses stop retries immediately and are cached for 300 seconds (`_notfound.json`). All cache writes use atomic temp-file + rename replacement.
+- **Garbage Collection**: Probabilistic (5% on requests), unlinks `_notfound.json` files older than 5 minutes and other cache files older than 24 hours.
 
 ### D. Upstream Outage & VPN App Protection
 - When an upstream fetch fails completely and no cache exists:
-  - **VPN Clients & API Consumers**: **MUST return HTTP 502 Bad Gateway**. VPN apps treat 502 as a temporary network failure and preserve existing working proxies. Returning HTTP 200 with empty configs causes apps to delete all stored servers.
+  - **Definitive Not Found (JSON `404`/`410`)**: Return the upstream `404` or `410` status directly to non-browser clients (never retry across fallback routes or return `502`).
+  - **VPN Clients & API Consumers (all other failures)**: **MUST return HTTP 502 Bad Gateway**. VPN apps treat 502 as a temporary network failure and preserve existing working proxies. Returning HTTP 200 with empty configs causes apps to delete all stored servers.
   - **Genuine Web Browsers**: Return HTML redirect with 0-second meta-refresh and JS redirect to the panel web URL.
 
 ### E. Multi-Domain Management & Proxy Configuration
